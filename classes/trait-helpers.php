@@ -127,7 +127,7 @@ trait Helpers {
 	}
 
 	private static function directory_search_text( $value ) {
-		return is_string( $value ) ? trim( wp_check_invalid_utf8( $value ) ) : '';
+		return is_string( $value ) ? sanitize_text_field( $value ) : '';
 	}
 
 	private static function count_value( $value ) {

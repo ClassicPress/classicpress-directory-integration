@@ -99,6 +99,10 @@ class ThemeInstall {
 
 	// Query the ClassicPress Directory
 	public static function do_directory_request( $args = array(), $type = 'themes' ) {
+		return self::request_directory( self::sanitize_args( $args ), $type );
+	}
+
+	private static function request_directory( $args, $type ) {
 		if ( 'themes' !== $type ) {
 			return array(
 				'success' => false,
@@ -106,7 +110,6 @@ class ThemeInstall {
 			);
 		}
 
-		$args = self::sanitize_args( $args );
 		if ( isset( $args['byslug'] ) ) {
 			$fields = $args['_fields'] ?? '';
 			$item   = self::directory_item( $type, $args['byslug'], 'meta,title' === $fields );
@@ -216,16 +219,19 @@ class ThemeInstall {
 		);
 
 		if ( isset( $_REQUEST['searchfor'] ) ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			$args['search'] = self::directory_search_text( wp_unslash( $_REQUEST['searchfor'] ) ); //phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			$args['search'] = is_string( $_REQUEST['searchfor'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['searchfor'] ) ) : ''; //phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		}
 		// Reset paginations for new searches
 		$searching = $args['search'] ?? '';
-		if ( isset( $_REQUEST['searchingfor'] ) && self::directory_search_text( wp_unslash( $_REQUEST['searchingfor'] ) ) !== $searching ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			$args['page'] = 1;
+		if ( isset( $_REQUEST['searchingfor'] ) ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			$previous_search = is_string( $_REQUEST['searchingfor'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['searchingfor'] ) ) : ''; //phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			if ( $previous_search !== $searching ) {
+				$args['page'] = 1;
+			}
 		}
 
 		$page   = $args['page'];
-		$result = $this->do_directory_request( $args );
+		$result = self::request_directory( $args, 'themes' );
 		if ( false === $result['success'] ) {
 			$this->add_notice( $result['error'], true );
 		}
