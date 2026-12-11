@@ -9,8 +9,6 @@ class ThemeInstall {
 
 	use Helpers;
 
-	private $local_cp_themes = false;
-
 	private $page = null;
 
 	public function __construct() {
@@ -36,12 +34,12 @@ class ThemeInstall {
 		if ( $hook !== $this->page ) {
 			return;
 		}
-		wp_enqueue_script( 'classicpress-directory-integration-js', plugins_url( '../scripts/directory-integration.js', __FILE__ ), array( 'wp-i18n' ), false, true );
+		wp_enqueue_script( 'classicpress-directory-integration-js', plugins_url( '../scripts/directory-integration.js', __FILE__ ), array( 'wp-i18n', 'cp-polyfill' ), false, true );
 		wp_set_script_translations( 'classicpress-directory-integration-js', 'classicpress-directory-integration', plugin_dir_path( 'classicpress-directory-integration' ) . 'languages' );
 	}
 
 	public function create_menu() {
-		if ( ! current_user_can( 'install_plugins' ) ) {
+		if ( ! current_user_can( 'install_themes' ) ) {
 			return;
 		}
 
@@ -55,7 +53,6 @@ class ThemeInstall {
 			2
 		);
 
-		add_action( 'load-' . $this->page, array( $this, 'activate_action' ) );
 		add_action( 'load-' . $this->page, array( $this, 'install_action' ) );
 	}
 
@@ -69,31 +66,6 @@ class ThemeInstall {
 		}
 	}
 
-	// Get all installed ClassicPress Themes
-	// This function is different from the one in ThemeUpdate class
-	// and considers a theme from the dir not only if it has UpdateURI
-	// but also if it have RequiresCP.
-	private function get_local_cp_themes() {
-
-		if ( $this->local_cp_themes !== false ) {
-			return $this->local_cp_themes;
-		}
-
-		$all_themes = wp_get_themes();
-		$cp_themes  = array();
-		foreach ( $all_themes as $slug => $inner ) {
-			$cp_themes[ ( $slug ) ] = array(
-				'WPSlug'   => $slug,
-				'Name'     => $inner->get( 'Name' ),
-				'Version'  => $inner->get( 'Version' ),
-				'ThemeURI' => $inner->get( 'ThemeURI' ),
-				'Active'   => get_template(),
-			);
-		}
-		$this->local_cp_themes = $cp_themes;
-		return $this->local_cp_themes;
-	}
-
 	// Validate and sanitize args for quering the ClassicPress Directory
 	public static function sanitize_args( $args ) {
 		foreach ( $args as $key => $value ) {
@@ -105,15 +77,15 @@ class ThemeInstall {
 					$sanitized    = true;
 					break;
 				case 'byslug':
-					$args[ $key ] = preg_replace( '[^A-Za-z0-9\-_]', '', $value );
+					$args[ $key ] = preg_replace( '/[^A-Za-z0-9_-]/', '', is_string( $value ) ? $value : '' );
 					$sanitized    = true;
 					break;
 				case 'search':
-					$args[ $key ] = sanitize_text_field( $value );
+					$args[ $key ] = self::directory_search_text( $value );
 					$sanitized    = true;
 					break;
 				case '_fields':
-					$args[ $key ] = preg_replace( '[^A-Za-z0-9\-_,]', '', $value );
+					$args[ $key ] = preg_replace( '/[^A-Za-z0-9_,-]/', '', is_string( $value ) ? $value : '' );
 					$sanitized    = true;
 					break;
 			}
@@ -127,68 +99,44 @@ class ThemeInstall {
 
 	// Query the ClassicPress Directory
 	public static function do_directory_request( $args = array(), $type = 'themes' ) {
-		$result['success'] = false;
-
-		if ( ! in_array( $type, array( 'themes', 'themes' ) ) ) {
-			$result['error'] = $type . ' is not a supported type';
-			return $result;
+		if ( 'themes' !== $type ) {
+			return array(
+				'success' => false,
+				'error'   => self::invalid_directory_response()->get_error_message(),
+			);
 		}
 
-		$args     = self::sanitize_args( $args );
-		$endpoint = \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . $type;
-		$endpoint = add_query_arg( $args, $endpoint );
-
-		$response = wp_remote_get( $endpoint, array( 'user-agent' => classicpress_user_agent() ) );
-
-		if ( is_wp_error( $response ) ) {
-			$result['error'] = rtrim( implode( ',', $response->get_error_messages() ), '.' );
-			return $result;
+		$args = self::sanitize_args( $args );
+		if ( isset( $args['byslug'] ) ) {
+			$fields = $args['_fields'] ?? '';
+			$item   = self::directory_item( $type, $args['byslug'], 'meta,title' === $fields );
+			return is_wp_error( $item )
+				? array(
+					'success' => false,
+					'error'   => $item->get_error_message(),
+				)
+				: array(
+					'success'     => true,
+					'total-pages' => 1,
+					'total-items' => 1,
+					'response'    => array( $item ),
+				);
 		}
 
-		$e = wp_remote_retrieve_response_code( $response );
-		if ( $e !== 200 ) {
-			$result['error'] = $response['response']['message'] . '.';
-			$result['code']  = $response['response']['code'];
-			if ( ! isset( $response['body'] ) || ! self::json_validate( $response['body'] ) ) {
-				return $result;
-			}
-			$api_message = json_decode( $response['body'], true );
-			if ( ! isset( $api_message['message'] ) ) {
-				return $result;
-			}
-			$result['error'] .= ' ' . $api_message['message'];
-			return $result;
-		}
-
-		if ( ! isset( $response['headers'] ) ) {
-			$result['error'] = 'No headers found';
-			return $result;
-		}
-
-		$headers = $response['headers']->getAll();
-		if ( ! isset( $headers['x-wp-total'] ) || ! isset( $headers['x-wp-totalpages'] ) ) {
-			$result['error'] = 'No pagination headers found';
-			return $result;
-		}
-
-		$data_from_dir = json_decode( wp_remote_retrieve_body( $response ), true );
-		if ( $data_from_dir === null ) {
-			$result['error'] = 'Failed decoding response';
-			return $result;
-		}
-
-		$result['success']     = true;
-		$result['total-pages'] = $headers['x-wp-totalpages'];
-		$result['total-items'] = $headers['x-wp-total'];
-		$result['response']    = $data_from_dir;
-
-		return $result;
+		$endpoint = \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . $type . '?' . http_build_query( $args, '', '&', PHP_QUERY_RFC3986 );
+		$result   = self::directory_page( $endpoint, $args['page'] ?? 1, $args['per_page'] ?? 10 );
+		return is_wp_error( $result )
+			? array(
+				'success' => false,
+				'error'   => $result->get_error_message(),
+			)
+			: $result;
 	}
 
 	// Enqueue a notice
 	private function add_notice( $message, $failure = false ) {
 		$other_notices = get_transient( 'cpdi_ti_notices' );
-		$notice        = $other_notices === false ? '' : $other_notices;
+		$notice        = is_string( $other_notices ) ? $other_notices : '';
 		$failure_style = $failure ? 'notice-error' : 'notice-success';
 		$notice       .= '<div class="notice ' . $failure_style . ' is-dismissible">';
 		$notice       .= '    <p>' . esc_html( $message ) . '</p>';
@@ -199,7 +147,7 @@ class ThemeInstall {
 	// Display notices
 	private function display_notices() {
 		$notices = get_transient( 'cpdi_ti_notices' );
-		if ( $notices === false ) {
+		if ( ! is_string( $notices ) ) {
 			return;
 		}
 		// This contains html formatted from 'add_notice' function that uses 'esc_html'.
@@ -207,120 +155,54 @@ class ThemeInstall {
 		delete_transient( 'cpdi_ti_notices' );
 	}
 
-	// Deal with activation requests
-	public function activate_action() {
-
-		// Load local themes information
-		$local_cp_themes = $this->get_local_cp_themes();
-
-		// Security checks
-		if ( ! isset( $_GET['action'] ) ) {
-			return;
-		}
-		if ( $_GET['action'] !== 'activate' ) {
-			return;
-		}
-		if ( ! check_admin_referer( 'activate', '_cpdi' ) ) {
-			return;
-		}
-		if ( ! current_user_can( 'install_themes' ) ) {
-			return;
-		}
-		if ( ! isset( $_REQUEST['slug'] ) ) {
-			return;
-		}
-
-		// Check if theme slug is proper
-		$slug = sanitize_key( wp_unslash( $_REQUEST['slug'] ) );
-
-		if ( ! array_key_exists( $slug, $local_cp_themes ) ) {
-			return;
-		}
-
-		// Activate Theme
-		$result = switch_theme( $local_cp_themes[ $slug ]['WPSlug'] );
-
-		if ( $result !== null ) {
-			// Translators: %1$s is the theme name.
-			$message = sprintf( esc_html__( 'Error activating %1$s.', 'classicpress-directory-integration' ), $local_cp_themes[ $slug ]['Name'] );
-			$this->add_notice( $message, true );
-		} else {
-			// Translators: %1$s is the theme name.
-			$message = sprintf( esc_html__( '%1$s activated.', 'classicpress-directory-integration' ), $local_cp_themes[ $slug ]['Name'] );
-			$this->add_notice( $message, false );
-		}
-
-		$sendback = remove_query_arg( array( 'action', 'slug', '_cpdi' ), wp_get_referer() );
-		wp_safe_redirect( $sendback );
-		exit;
-	}
-
 	// Deal with installation requests
 	public function install_action() {
 
-		// Security checks
-		if ( ! isset( $_GET['action'] ) ) {
+		if ( ! isset( $_GET['action'] ) || 'install' !== $_GET['action'] ) {
 			return;
 		}
-		if ( $_GET['action'] !== 'install' ) {
+		if ( is_multisite() !== is_network_admin() || ! current_user_can( 'install_themes' ) ) {
 			return;
 		}
-		if ( ! check_admin_referer( 'install', '_cpdi' ) ) {
+		if ( ! isset( $_GET['slug'] ) || ! is_string( $_GET['slug'] ) ) {
 			return;
 		}
-		if ( ! current_user_can( 'install_themes' ) ) {
-			return;
-		}
-		if ( ! isset( $_REQUEST['slug'] ) ) {
-			return;
-		}
-		// Check if theme slug is proper
-		$slug = sanitize_key( wp_unslash( $_REQUEST['slug'] ) );
 
-		// Get github release file
-		$args     = array(
-			'byslug'  => $slug,
-			'_fields' => 'meta,title',
-		);
-		$response = $this->do_directory_request( $args, 'themes' );
+		$slug  = sanitize_key( wp_unslash( $_GET['slug'] ) );
+		$nonce = 'cpdi-install-theme_' . $slug;
+		check_admin_referer( $nonce );
 
-		if ( ! $response['success'] || ! isset( $response['response'][0]['meta']['download_link'] ) ) {
-			// Translators: %1$s is the theme name.
-			$message = sprintf( esc_html__( 'API error for theme %1$s.', 'classicpress-directory-integration' ), $local_cp_themes[ $slug ]['Name'] );
-			$this->add_notice( $message, true );
-			$sendback = remove_query_arg( array( 'action', 'slug', '_cpdi' ), wp_get_referer() );
-			wp_safe_redirect( $sendback );
+		$catalog_url = remove_query_arg( array( 'action', 'slug', '_wpnonce' ) );
+
+		$item = self::directory_item( 'themes', $slug, true );
+		if ( is_wp_error( $item ) ) {
+			$this->add_notice( $item->get_error_message(), true );
+			wp_safe_redirect( $catalog_url );
 			exit;
 		}
 
-		$installation_url = $response['response'][0]['meta']['download_link'];
-		$theme_name       = $response['response'][0]['title']['rendered'];
-
-		// Install Theme
-		$skin     = new ThemeInstallSkin( array( 'type' => 'theme' ) );
-		$upgrader = new \Theme_Upgrader( $skin );
-		$response = $upgrader->install( $installation_url );
-
-		if ( $response !== true ) {
-			// Translators: %1$s is the theme name.
-			$message = sprintf( esc_html__( 'Error installing %1$s.', 'classicpress-directory-integration' ), $theme_name );
-			$this->add_notice( $message, true );
-		} else {
-			// Translators: %1$s is the theme name.
-			$message = sprintf( esc_html__( '%1$s installed.', 'classicpress-directory-integration' ), $theme_name );
-			$this->add_notice( $message, false );
-		}
-
-		$sendback = remove_query_arg( array( 'action', 'slug', '_cpdi' ), wp_get_referer() );
-		wp_safe_redirect( $sendback );
-		exit;
+		$skin = new \Theme_Installer_Skin(
+			array(
+				'title' => esc_html__( 'Install Theme', 'classicpress-directory-integration' ),
+				'url'   => add_query_arg(
+					array(
+						'action' => 'install',
+						'slug'   => $slug,
+					),
+					$catalog_url
+				),
+				'nonce' => $nonce,
+			)
+		);
+		$this->show_directory_install( new \Theme_Upgrader( $skin ), $item['meta']['download_link'], $catalog_url );
 	}
 
 	// Render "CP Themes" menu
 	public function render_menu() {
 	 // phpcs:ignore Generic.Metrics.CyclomaticComplexity.TooHigh
 		// Load local themes information
-		$local_cp_themes = $this->get_local_cp_themes();
+		$local_cp_themes = wp_get_themes();
+		$stylesheet      = get_stylesheet();
 
 		// Set age number if empty
 		// We check nonces only on activations and installations.
@@ -334,25 +216,25 @@ class ThemeInstall {
 		);
 
 		if ( isset( $_REQUEST['searchfor'] ) ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			$args['search'] = sanitize_text_field( wp_unslash( $_REQUEST['searchfor'] ) ); //phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			$args['search'] = self::directory_search_text( wp_unslash( $_REQUEST['searchfor'] ) ); //phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		}
 		// Reset paginations for new searches
 		$searching = $args['search'] ?? '';
-		if ( isset( $_REQUEST['searchingfor'] ) && $_REQUEST['searchingfor'] !== $searching ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		if ( isset( $_REQUEST['searchingfor'] ) && self::directory_search_text( wp_unslash( $_REQUEST['searchingfor'] ) ) !== $searching ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			$args['page'] = 1;
 		}
 
+		$page   = $args['page'];
 		$result = $this->do_directory_request( $args );
-		if ( $result['success'] === false ) {
-			// Query failed, display errors and exit.
-			$this->add_notice( esc_html( $result['error'] ) . ' (' . esc_html( $result['code'] ) . ').', true );
+		if ( false === $result['success'] ) {
+			$this->add_notice( $result['error'], true );
 		}
 
 		// Set up variables
 		$themes = $result['response'] ?? array();
 		$pages  = $result['total-pages'] ?? 0;
 
-		if ( $themes === array() ) {
+		if ( $result['success'] && array() === $themes ) {
 			$this->add_notice( esc_html__( 'No themes found.', 'classicpress-directory-integration' ), true );
 		}
 
@@ -388,14 +270,10 @@ class ThemeInstall {
 				<div class="cp-plugin-cards">
 					<?php
 					foreach ( $themes as $theme ) {
-						$slug              = $theme['meta']['slug'];
-						$content           = $theme['content']['rendered'];
-						$vetted            = $theme['meta']['cpcs_status'] === 'passing' ? '<span class="vetted-theme dashicons dashicons-shield"></span>' : '';
-						$vetted_article    = $theme['meta']['cpcs_status'] === 'passing' ? ' vetted-theme' : '';
-						$markdown_contents = self::get_markdown_contents( $content, '<div class="markdown-heading">', '</div>' );
-						foreach ( $markdown_contents as $markdown_content ) {
-							$content = str_replace( '<div class="markdown-heading">' . $markdown_content . '</div>', $markdown_content, $content );
-						}
+						$slug           = $theme['meta']['slug'];
+						$content        = self::unwrap_markdown_headings( $theme['content']['rendered'] );
+						$vetted         = 'passing' === $theme['meta']['cpcs_status'] ? '<span class="vetted-theme dashicons dashicons-shield"></span>' : '';
+						$vetted_article = 'passing' === $theme['meta']['cpcs_status'] ? ' vetted-theme' : '';
 						?>
 						<article class="cp-plugin-card<?php echo esc_attr( $vetted_article ); ?>" id="cp-plugin-id-<?php echo esc_attr( $slug ); ?>">
 							<header class="cp-plugin-card-header">
@@ -424,27 +302,37 @@ class ThemeInstall {
 														'slug' => $slug,
 													)
 												),
-												'install',
-												'_cpdi'
+												'cpdi-install-theme_' . $slug
 											)
 										) . '" class="button install-now">' . esc_html__( 'Install', 'classicpress-directory-integration' ) . '</a>';
 									}
-									if ( array_key_exists( $slug, $local_cp_themes ) && ( $local_cp_themes[ $slug ]['Active'] == $slug ) ) {
-										echo '<span class="button cp-plugin-installed" tabindex="0">' . esc_html__( 'Active', 'classicpress-directory-integration' ) . '</span>';
-									}
-									if ( array_key_exists( $slug, $local_cp_themes ) && ( $local_cp_themes[ $slug ]['Active'] != $slug ) ) {
-										echo '<a href="' . esc_url(
-											wp_nonce_url(
-												add_query_arg(
+									if ( isset( $local_cp_themes[ $slug ] ) && $local_cp_themes[ $slug ]->exists() ) {
+										$local_theme = $local_cp_themes[ $slug ];
+										if ( is_network_admin() ) {
+											if ( $local_theme->is_allowed( 'network' ) ) {
+												echo '<span class="button cp-plugin-installed" tabindex="0">' . esc_html__( 'Network Enabled', 'classicpress-directory-integration' ) . '</span>';
+											} elseif ( current_user_can( 'manage_network_themes' ) ) {
+												$url = add_query_arg(
 													array(
-														'action' => 'activate',
-														'slug' => $slug,
-													)
+														'action' => 'enable',
+														'theme'  => rawurlencode( $slug ),
+													),
+													network_admin_url( 'themes.php' )
+												);
+												echo '<a href="' . esc_url( wp_nonce_url( $url, 'enable-theme_' . $slug ) ) . '" class="button button-primary">' . esc_html__( 'Network Enable', 'classicpress-directory-integration' ) . '</a>';
+											}
+										} elseif ( $slug === $stylesheet ) {
+											echo '<span class="button cp-plugin-installed" tabindex="0">' . esc_html__( 'Active', 'classicpress-directory-integration' ) . '</span>';
+										} elseif ( current_user_can( 'switch_themes' ) && $local_theme->is_allowed() ) {
+											$url = add_query_arg(
+												array(
+													'action'     => 'activate',
+													'stylesheet' => rawurlencode( $slug ),
 												),
-												'activate',
-												'_cpdi'
-											)
-										) . '" class="button button-primary">' . esc_html__( 'Activate', 'classicpress-directory-integration' ) . '</a>';
+												admin_url( 'themes.php' )
+											);
+											echo '<a href="' . esc_url( wp_nonce_url( $url, 'switch-theme_' . $slug ) ) . '" class="button button-primary">' . esc_html__( 'Activate', 'classicpress-directory-integration' ) . '</a>';
+										}
 									}
 									?>
 								</div>
@@ -458,8 +346,14 @@ class ThemeInstall {
 				<nav aria-label="<?php esc_attr_e( 'theme search results navigation', 'classicpress-directory-integration' ); ?>">
 					<ul class="cp-plugins-pagination">
 						<?php
-						for ( $x = 1; $x <= $pages; $x++ ) {
-							$current_page = ( $x == $page ) ? ' cp-current-page" aria-current="page' : '';
+						$previous = 0;
+						foreach ( self::directory_page_links( $page, $pages ) as $x ) {
+							if ( $x - $previous > 1 ) {
+								echo '<li aria-hidden="true">&hellip;</li>';
+							}
+							$previous = $x;
+
+							$current_page = ( $x === $page ) ? ' cp-current-page" aria-current="page' : '';
 							$link         = '<a href="' . esc_url_raw( add_query_arg( array( 'getpage' => $x ), remove_query_arg( array( 'getpage', 'searchingfor' ) ) ) ) . '">' . (int) $x . '</a>';
 							echo '<li class="cp-search-page-item' . wp_kses_post( $current_page ) . '">' . wp_kses_post( $link ) . '</li>';
 						}
@@ -473,16 +367,4 @@ class ThemeInstall {
 
 		<?php
 	} // End of render_menu()
-}
-
-// phpcs:ignore Generic.Files.OneObjectStructurePerFile.MultipleFound
-class ThemeInstallSkin extends \Theme_Installer_Skin {
-	public function header() {
-	}
-	public function footer() {
-	}
-	public function error( $errors ) {
-	}
-	public function feedback( $string, ...$args ) {
-	}
 }

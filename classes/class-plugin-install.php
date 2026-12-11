@@ -36,8 +36,7 @@ class PluginInstall {
 		if ( $hook !== $this->page ) {
 			return;
 		}
-		wp_enqueue_script( 'cp-polyfill' );
-		wp_enqueue_script( 'classicpress-directory-integration-js', plugins_url( '../scripts/directory-integration.js', __FILE__ ), array( 'wp-i18n' ), false, true );
+		wp_enqueue_script( 'classicpress-directory-integration-js', plugins_url( '../scripts/directory-integration.js', __FILE__ ), array( 'wp-i18n', 'cp-polyfill' ), false, true );
 		wp_set_script_translations( 'classicpress-directory-integration-js', 'classicpress-directory-integration', plugin_dir_path( 'classicpress-directory-integration' ) . 'languages' );
 	}
 
@@ -56,7 +55,6 @@ class PluginInstall {
 			2
 		);
 
-		add_action( 'load-' . $this->page, array( $this, 'activate_action' ) );
 		add_action( 'load-' . $this->page, array( $this, 'install_action' ) );
 	}
 
@@ -74,35 +72,11 @@ class PluginInstall {
 		}
 	}
 
-	// Get all installed ClassicPress plugin
-	// This function is different from the one in PluginUpdate class
-	// and considers a plugin from the dir not only if it has UpdateURI
-	// but also if it has RequiresCP.
+	// Get locally installed plugins by their unambiguous Directory identity.
 	private function get_local_cp_plugins() {
-
-		if ( $this->local_cp_plugins !== false ) {
-			return $this->local_cp_plugins;
+		if ( false === $this->local_cp_plugins ) {
+			$this->local_cp_plugins = self::directory_plugin_inventory();
 		}
-
-		$all_plugins = get_plugins();
-		$cp_plugins  = array();
-		foreach ( $all_plugins as $slug => $plugin ) {
-			if ( ! array_key_exists( 'UpdateURI', $plugin ) && ! array_key_exists( 'RequiresCP', $plugin ) ) {
-				continue;
-			}
-			if ( strpos( $plugin['UpdateURI'], \CLASSICPRESS_DIRECTORY_INTEGRATION_URL ) !== 0 && ! array_key_exists( 'RequiresCP', $plugin ) ) {
-				continue;
-			}
-			$cp_plugins[ dirname( $slug ) ] = array(
-				'WPSlug'    => $slug,
-				'Name'      => $plugin['Name'],
-				'Version'   => $plugin['Version'],
-				'PluginURI' => array_key_exists( 'PluginURI', $plugin ) ? $plugin['PluginURI'] : null,
-				'Active'    => is_plugin_active( $slug ),
-			);
-		}
-
-		$this->local_cp_plugins = $cp_plugins;
 		return $this->local_cp_plugins;
 	}
 
@@ -117,15 +91,15 @@ class PluginInstall {
 					$sanitized    = true;
 					break;
 				case 'byslug':
-					$args[ $key ] = preg_replace( '[^A-Za-z0-9\-_]', '', $value );
+					$args[ $key ] = preg_replace( '/[^A-Za-z0-9_-]/', '', is_string( $value ) ? $value : '' );
 					$sanitized    = true;
 					break;
 				case 'search':
-					$args[ $key ] = sanitize_text_field( $value );
+					$args[ $key ] = self::directory_search_text( $value );
 					$sanitized    = true;
 					break;
 				case '_fields':
-					$args[ $key ] = preg_replace( '[^A-Za-z0-9\-_,]', '', $value );
+					$args[ $key ] = preg_replace( '/[^A-Za-z0-9_,-]/', '', is_string( $value ) ? $value : '' );
 					$sanitized    = true;
 					break;
 			}
@@ -139,68 +113,44 @@ class PluginInstall {
 
 	// Query the ClassicPress Directory
 	public static function do_directory_request( $args = array(), $type = 'plugins' ) {
-		$result['success'] = false;
-
-		if ( ! in_array( $type, array( 'plugins', 'themes' ) ) ) {
-			$result['error'] = $type . ' is not a supported type';
-			return $result;
+		if ( ! in_array( $type, array( 'plugins', 'themes' ), true ) ) {
+			return array(
+				'success' => false,
+				'error'   => self::invalid_directory_response()->get_error_message(),
+			);
 		}
 
-		$args     = self::sanitize_args( $args );
-		$endpoint = \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . $type;
-		$endpoint = add_query_arg( $args, $endpoint );
-
-		$response = wp_remote_get( $endpoint, array( 'user-agent' => classicpress_user_agent() ) );
-
-		if ( is_wp_error( $response ) ) {
-			$result['error'] = rtrim( implode( ',', $response->get_error_messages() ), '.' );
-			return $result;
+		$args = self::sanitize_args( $args );
+		if ( isset( $args['byslug'] ) ) {
+			$fields = $args['_fields'] ?? '';
+			$item   = self::directory_item( $type, $args['byslug'], 'meta,title' === $fields );
+			return is_wp_error( $item )
+				? array(
+					'success' => false,
+					'error'   => $item->get_error_message(),
+				)
+				: array(
+					'success'     => true,
+					'total-pages' => 1,
+					'total-items' => 1,
+					'response'    => array( $item ),
+				);
 		}
 
-		$e = wp_remote_retrieve_response_code( $response );
-		if ( $e !== 200 ) {
-			$result['error'] = $response['response']['message'] . '.';
-			$result['code']  = $response['response']['code'];
-			if ( ! isset( $response['body'] ) || ! self::json_validate( $response['body'] ) ) {
-				return $result;
-			}
-			$api_message = json_decode( $response['body'], true );
-			if ( ! isset( $api_message['message'] ) ) {
-				return $result;
-			}
-			$result['error'] .= ' ' . $api_message['message'];
-			return $result;
-		}
-
-		if ( ! isset( $response['headers'] ) ) {
-			$result['error'] = 'No headers found';
-			return $result;
-		}
-
-		$headers = $response['headers']->getAll();
-		if ( ! isset( $headers['x-wp-total'] ) || ! isset( $headers['x-wp-totalpages'] ) ) {
-			$result['error'] = 'No pagination headers found';
-			return $result;
-		}
-
-		$data_from_dir = json_decode( wp_remote_retrieve_body( $response ), true );
-		if ( $data_from_dir === null ) {
-			$result['error'] = 'Failed decoding response';
-			return $result;
-		}
-
-		$result['success']     = true;
-		$result['total-pages'] = $headers['x-wp-totalpages'];
-		$result['total-items'] = $headers['x-wp-total'];
-		$result['response']    = $data_from_dir;
-
-		return $result;
+		$endpoint = \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . $type . '?' . http_build_query( $args, '', '&', PHP_QUERY_RFC3986 );
+		$result   = self::directory_page( $endpoint, $args['page'] ?? 1, $args['per_page'] ?? 10 );
+		return is_wp_error( $result )
+			? array(
+				'success' => false,
+				'error'   => $result->get_error_message(),
+			)
+			: $result;
 	}
 
 	// Enqueue a notice
 	private function add_notice( $message, $failure = false ) {
 		$other_notices = get_transient( 'cpdi_pi_notices' );
-		$notice        = $other_notices === false ? '' : $other_notices;
+		$notice        = is_string( $other_notices ) ? $other_notices : '';
 		$failure_style = $failure ? 'notice-error' : 'notice-success';
 		$notice       .= '<div class="notice ' . $failure_style . ' is-dismissible">';
 		$notice       .= '    <p>' . esc_html( $message ) . '</p>';
@@ -211,7 +161,7 @@ class PluginInstall {
 	// Display notices
 	private function display_notices() {
 		$notices = get_transient( 'cpdi_pi_notices' );
-		if ( $notices === false ) {
+		if ( ! is_string( $notices ) ) {
 			return;
 		}
 		// This contains html formatted from 'add_notice' function that uses 'esc_html'.
@@ -219,110 +169,52 @@ class PluginInstall {
 		delete_transient( 'cpdi_pi_notices' );
 	}
 
-	// Deal with activation requests
-	public function activate_action() {
-
-		// Load local plugins information
-		$local_cp_plugins = $this->get_local_cp_plugins();
-
-		// Security checks
-		if ( ! isset( $_GET['action'] ) ) {
-			return;
-		}
-		if ( $_GET['action'] !== 'activate' ) {
-			return;
-		}
-		if ( ! check_admin_referer( 'activate', '_cpdi' ) ) {
-			return;
-		}
-		if ( ! current_user_can( 'activate_plugins' ) ) {
-			return;
-		}
-		if ( ! isset( $_REQUEST['slug'] ) ) {
-			return;
-		}
-		// Check if plugin slug is proper
-		$slug = sanitize_key( wp_unslash( $_REQUEST['slug'] ) );
-		if ( ! array_key_exists( $slug, $local_cp_plugins ) ) {
-			return;
-		}
-
-		// Activate plugin
-		$result = activate_plugin( $local_cp_plugins[ $slug ]['WPSlug'] );
-
-		if ( $result !== null ) {
-			// Translators: %1$s is the plugin name.
-			$message = sprintf( esc_html__( 'Error activating %1$s.', 'classicpress-directory-integration' ), $local_cp_plugins[ $slug ]['Name'] );
-			$this->add_notice( $message, true );
-		} else {
-			// Translators: %1$s is the plugin name.
-			$message = sprintf( esc_html__( '%1$s activated.', 'classicpress-directory-integration' ), $local_cp_plugins[ $slug ]['Name'] );
-			$this->add_notice( $message, false );
-		}
-
-		$sendback = remove_query_arg( array( 'action', 'slug', '_cpdi' ), wp_get_referer() );
-		wp_safe_redirect( $sendback );
-		exit;
-	}
-
 	// Deal with installation requests
 	public function install_action() {
 
-		// Security checks
-		if ( ! isset( $_GET['action'] ) ) {
+		if ( ! isset( $_GET['action'] ) || 'install' !== $_GET['action'] ) {
 			return;
 		}
-		if ( $_GET['action'] !== 'install' ) {
+		if ( is_multisite() !== is_network_admin() || ! current_user_can( 'install_plugins' ) ) {
 			return;
 		}
-		if ( ! check_admin_referer( 'install', '_cpdi' ) ) {
+		if ( ! isset( $_GET['slug'] ) || ! is_string( $_GET['slug'] ) ) {
 			return;
 		}
-		if ( ! current_user_can( 'install_plugins' ) ) {
-			return;
-		}
-		if ( ! isset( $_REQUEST['slug'] ) ) {
-			return;
-		}
-		// Check if plugin slug is proper
-		$slug = sanitize_key( wp_unslash( $_REQUEST['slug'] ) );
 
-		// Get github release file
-		$args     = array(
-			'byslug'  => $slug,
-			'_fields' => 'meta,title',
-		);
-		$response = $this->do_directory_request( $args, 'plugins' );
-		if ( ! $response['success'] || ! isset( $response['response'][0]['meta']['download_link'] ) ) {
-			// Translators: %1$s is the plugin name.
-			$message = sprintf( esc_html__( 'API error.', 'classicpress-directory-integration' ), $local_cp_plugins[ $slug ]['Name'] );
-			$this->add_notice( $message, true );
-			$sendback = remove_query_arg( array( 'action', 'slug', '_cpdi' ), wp_get_referer() );
-			wp_safe_redirect( $sendback );
+		$slug  = sanitize_key( wp_unslash( $_GET['slug'] ) );
+		$nonce = 'cpdi-install-plugin_' . $slug;
+		check_admin_referer( $nonce );
+
+		$catalog_url = remove_query_arg( array( 'action', 'slug', '_wpnonce' ) );
+
+		$local_cp_plugins = $this->get_local_cp_plugins();
+		if ( array_key_exists( $slug, $local_cp_plugins ) && ! isset( $local_cp_plugins[ $slug ] ) ) {
+			$item = new \WP_Error( 'cpdi_ambiguous_plugin', __( 'Multiple installed plugins use this Directory listing.', 'classicpress-directory-integration' ) );
+		} else {
+			$item = self::directory_item( 'plugins', $slug, true );
+		}
+
+		if ( is_wp_error( $item ) ) {
+			$this->add_notice( $item->get_error_message(), true );
+			wp_safe_redirect( $catalog_url );
 			exit;
 		}
 
-		$installation_url = $response['response'][0]['meta']['download_link'];
-		$plugin_name      = $response['response'][0]['title']['rendered'];
-
-		// Install plugin
-		$skin     = new PluginInstallSkin( array( 'type' => 'plugin' ) );
-		$upgrader = new \Plugin_Upgrader( $skin );
-		$response = $upgrader->install( $installation_url );
-
-		if ( $response !== true ) {
-			// Translators: %1$s is the plugin name.
-			$message = sprintf( esc_html__( 'Error installing %1$s.', 'classicpress-directory-integration' ), $plugin_name );
-			$this->add_notice( $message, true );
-		} else {
-			// Translators: %1$s is the plugin name.
-			$message = sprintf( esc_html__( '%1$s installed.', 'classicpress-directory-integration' ), $plugin_name );
-			$this->add_notice( $message, false );
-		}
-
-		$sendback = remove_query_arg( array( 'action', 'slug', '_cpdi' ), wp_get_referer() );
-		wp_safe_redirect( $sendback );
-		exit;
+		$skin = new \Plugin_Installer_Skin(
+			array(
+				'title' => esc_html__( 'Install Plugin', 'classicpress-directory-integration' ),
+				'url'   => add_query_arg(
+					array(
+						'action' => 'install',
+						'slug'   => $slug,
+					),
+					$catalog_url
+				),
+				'nonce' => $nonce,
+			)
+		);
+		$this->show_directory_install( new \Plugin_Upgrader( $skin ), $item['meta']['download_link'], $catalog_url );
 	}
 
 	// Render "Install CP plugins" menu
@@ -343,25 +235,25 @@ class PluginInstall {
 		);
 
 		if ( isset( $_REQUEST['searchfor'] ) ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			$args['search'] = sanitize_text_field( wp_unslash( $_REQUEST['searchfor'] ) ); //phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			$args['search'] = self::directory_search_text( wp_unslash( $_REQUEST['searchfor'] ) ); //phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		}
 		// Reset paginations for new searches
 		$searching = $args['search'] ?? '';
-		if ( isset( $_REQUEST['searchingfor'] ) && $_REQUEST['searchingfor'] !== $searching ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		if ( isset( $_REQUEST['searchingfor'] ) && self::directory_search_text( wp_unslash( $_REQUEST['searchingfor'] ) ) !== $searching ) { //phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			$args['page'] = 1;
 		}
 
+		$page   = $args['page'];
 		$result = $this->do_directory_request( $args );
-		if ( $result['success'] === false ) {
-			// Query failed, display errors and exit.
-			$this->add_notice( esc_html( $result['error'] ) . ' (' . esc_html( $result['code'] ) . ').', true );
+		if ( false === $result['success'] ) {
+			$this->add_notice( $result['error'], true );
 		}
 
 		// Set up variables
 		$plugins = $result['response'] ?? array();
 		$pages   = $result['total-pages'] ?? 0;
 
-		if ( $plugins === array() ) {
+		if ( $result['success'] && array() === $plugins ) {
 			$this->add_notice( esc_html__( 'No plugins found.', 'classicpress-directory-integration' ), true );
 		}
 
@@ -397,14 +289,10 @@ class PluginInstall {
 				<div class="cp-plugin-cards">
 					<?php
 					foreach ( $plugins as $plugin ) {
-						$slug              = $plugin['meta']['slug'];
-						$content           = $plugin['content']['rendered'];
-						$vetted            = $plugin['meta']['cpcs_status'] === 'passing' ? '<span class="dashicons dashicons-shield"></span>' : '';
-						$vetted_article    = $plugin['meta']['cpcs_status'] === 'passing' ? ' vetted-plugin' : '';
-						$markdown_contents = self::get_markdown_contents( $content, '<div class="markdown-heading">', '</div>' );
-						foreach ( $markdown_contents as $markdown_content ) {
-							$content = str_replace( '<div class="markdown-heading">' . $markdown_content . '</div>', $markdown_content, $content );
-						}
+						$slug           = $plugin['meta']['slug'];
+						$content        = self::unwrap_markdown_headings( $plugin['content']['rendered'] );
+						$vetted         = 'passing' === $plugin['meta']['cpcs_status'] ? '<span class="dashicons dashicons-shield"></span>' : '';
+						$vetted_article = 'passing' === $plugin['meta']['cpcs_status'] ? ' vetted-plugin' : '';
 						?>
 						<article class="cp-plugin-card<?php echo esc_attr( $vetted_article ); ?>" id="cp-plugin-id-<?php echo esc_attr( $slug ); ?>">
 							<header class="cp-plugin-card-header">
@@ -433,27 +321,29 @@ class PluginInstall {
 														'slug' => $slug,
 													)
 												),
-												'install',
-												'_cpdi'
+												'cpdi-install-plugin_' . $slug
 											)
 										) . '" class="button install-now">' . esc_html__( 'Install', 'classicpress-directory-integration' ) . '</a>';
 									}
-									if ( array_key_exists( $slug, $local_cp_plugins ) && $local_cp_plugins[ $slug ]['Active'] ) {
-										echo '<span class="button cp-plugin-installed" tabindex="0">' . esc_html__( 'Active', 'classicpress-directory-integration' ) . '</span>';
-									}
-									if ( array_key_exists( $slug, $local_cp_plugins ) && ! $local_cp_plugins[ $slug ]['Active'] ) {
-										echo '<a href="' . esc_url(
-											wp_nonce_url(
-												add_query_arg(
-													array(
-														'action' => 'activate',
-														'slug' => $slug,
-													)
+									if ( array_key_exists( $slug, $local_cp_plugins ) && ! isset( $local_cp_plugins[ $slug ] ) ) {
+										echo '<span class="button disabled" aria-disabled="true">' . esc_html__( 'Multiple installed matches', 'classicpress-directory-integration' ) . '</span>';
+									} elseif ( isset( $local_cp_plugins[ $slug ] ) ) {
+										$plugin_file = $local_cp_plugins[ $slug ]['WPSlug'];
+										$is_active   = is_network_admin() ? is_plugin_active_for_network( $plugin_file ) : is_plugin_active( $plugin_file );
+										if ( $is_active ) {
+											$label = is_network_admin() ? __( 'Network Active', 'classicpress-directory-integration' ) : __( 'Active', 'classicpress-directory-integration' );
+											echo '<span class="button cp-plugin-installed" tabindex="0">' . esc_html( $label ) . '</span>';
+										} elseif ( current_user_can( 'activate_plugins' ) && current_user_can( 'activate_plugin', $plugin_file ) ) {
+											$url   = add_query_arg(
+												array(
+													'action' => 'activate',
+													'plugin' => rawurlencode( $plugin_file ),
 												),
-												'activate',
-												'_cpdi'
-											)
-										) . '" class="button button-primary">' . esc_html__( 'Activate', 'classicpress-directory-integration' ) . '</a>';
+												self_admin_url( 'plugins.php' )
+											);
+											$label = is_network_admin() ? __( 'Network Activate', 'classicpress-directory-integration' ) : __( 'Activate', 'classicpress-directory-integration' );
+											echo '<a href="' . esc_url( wp_nonce_url( $url, 'activate-plugin_' . $plugin_file ) ) . '" class="button button-primary">' . esc_html( $label ) . '</a>';
+										}
 									}
 									?>
 								</div>
@@ -467,8 +357,14 @@ class PluginInstall {
 				<nav aria-label="<?php esc_attr_e( 'Plugin search results navigation', 'classicpress-directory-integration' ); ?>">
 					<ul class="cp-plugins-pagination">
 						<?php
-						for ( $x = 1; $x <= $pages; $x++ ) {
-							$current_page = ( $x == $page ) ? ' cp-current-page" aria-current="page' : '';
+						$previous = 0;
+						foreach ( self::directory_page_links( $page, $pages ) as $x ) {
+							if ( $x - $previous > 1 ) {
+								echo '<li aria-hidden="true">&hellip;</li>';
+							}
+							$previous = $x;
+
+							$current_page = ( $x === $page ) ? ' cp-current-page" aria-current="page' : '';
 							$link         = '<a href="' . esc_url( add_query_arg( array( 'getpage' => $x ), remove_query_arg( array( 'getpage', 'searchingfor' ) ) ) ) . '">' . (int) $x . '</a>';
 							echo '<li class="cp-search-page-item' . wp_kses_post( $current_page ) . '">' . wp_kses_post( $link ) . '</li>';
 						}
@@ -482,16 +378,4 @@ class PluginInstall {
 
 		<?php
 	} // End of render_menu()
-}
-
-// phpcs:ignore Generic.Files.OneObjectStructurePerFile.MultipleFound
-class PluginInstallSkin extends \Plugin_Installer_Skin {
-	public function header() {
-	}
-	public function footer() {
-	}
-	public function error( $errors ) {
-	}
-	public function feedback( $string, ...$args ) {
-	}
 }
