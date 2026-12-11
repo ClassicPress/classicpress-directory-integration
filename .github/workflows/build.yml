@@ -6,25 +6,25 @@ jobs:
   build:
     name: Upload Release Asset
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      PLUGIN_NAME: ${{ github.event.repository.name }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      ARCHIVE_PATH: ${{ github.event.repository.name }}-${{ github.ref_name }}.zip
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-      - name: setup git config
-        run: |
-          git config user.name "GitHub Actions Bot"
-          git config user.email "<>"
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Create artifact
-        run : |
-          git archive -o ${{ github.event.repository.name }}-${{ github.ref_name }}.zip --prefix ${{ github.event.repository.name }}/ HEAD 
-          ls
+        run: git archive -o "$ARCHIVE_PATH" --prefix "$PLUGIN_NAME/" HEAD
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
-            name: ${{ github.event.repository.name }}-${{ github.ref_name }}
-            path: ${{ github.event.repository.name }}-${{ github.ref_name }}.zip
+          name: ${{ github.event.repository.name }}-${{ github.ref_name }}
+          path: ${{ env.ARCHIVE_PATH }}
       - name: Upload to release
-        uses: JasonEtco/upload-to-release@master
-        with:
-          args: ${{ github.event.repository.name }}-${{ github.ref_name }}.zip application/zip
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" "$ARCHIVE_PATH"
