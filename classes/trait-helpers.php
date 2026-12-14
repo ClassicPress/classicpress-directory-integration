@@ -247,12 +247,22 @@ trait Helpers {
 			&& self::valid_install_count( $record['active_installs'] ?? null );
 	}
 
-	private static function valid_directory_cache( $data ) {
-		if ( ! is_array( $data ) ) {
+	private static function valid_directory_cache( $cache, $inventory ) {
+		if ( ! is_array( $cache ) || ! is_array( $cache['slugs'] ?? null ) || ! is_array( $cache['records'] ?? null ) ) {
 			return false;
 		}
-		foreach ( $data as $slug => $record ) {
-			if ( ! self::directory_slug( (string) $slug ) || ! self::valid_update_record( $record ) ) {
+		$covered = array();
+		foreach ( $cache['slugs'] as $slug ) {
+			if ( ! self::directory_slug( $slug ) ) {
+				return false;
+			}
+			$covered[ $slug ] = true;
+		}
+		if ( array_diff_key( $inventory, $covered ) ) {
+			return false;
+		}
+		foreach ( $cache['records'] as $slug => $record ) {
+			if ( ! isset( $covered[ $slug ] ) || ! self::valid_update_record( $record ) ) {
 				return false;
 			}
 		}
@@ -263,7 +273,7 @@ trait Helpers {
 		if ( array() === $inventory ) {
 			return array();
 		}
-		$slugs = array_keys( $inventory );
+		$slugs = array_map( 'strval', array_keys( $inventory ) );
 		sort( $slugs, SORT_STRING );
 		$endpoint  = \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . $type . '?byslug=' . implode( ',', array_map( 'rawurlencode', $slugs ) ) . '&_fields=meta';
 		$key       = get_current_blog_id() . ':' . $endpoint;
@@ -277,7 +287,7 @@ trait Helpers {
 			if ( ! array_key_exists( $key, $this->directory_cache ) ) {
 				$cached = get_transient( $transient );
 
-				$this->directory_cache[ $key ] = self::valid_directory_cache( $cached ) ? array_intersect_key( $cached, $inventory ) : null;
+				$this->directory_cache[ $key ] = self::valid_directory_cache( $cached, $inventory ) ? array_intersect_key( $cached['records'], $inventory ) : null;
 			}
 			if ( is_array( $this->directory_cache[ $key ] ) ) {
 				return $this->directory_cache[ $key ];
@@ -295,7 +305,15 @@ trait Helpers {
 			return array();
 		}
 
-		set_transient( $transient, $data, 3 * HOUR_IN_SECONDS );
+		// Record coverage even when the Directory returned no matching records.
+		set_transient(
+			$transient,
+			array(
+				'slugs'   => $slugs,
+				'records' => $data,
+			),
+			3 * HOUR_IN_SECONDS
+		);
 		return $data;
 	}
 
