@@ -15,6 +15,10 @@ class ThemeUpdate {
 		add_filter( $update_plugins_hook, array( $this, 'update_uri_filter' ), 10, 4 );
 	}
 
+	private static function matches_directory_theme( $uri, $stylesheet ) {
+		return $uri === \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . 'themes?byslug=' . $stylesheet;
+	}
+
 	// Get all installed ClassicPress themes
 	private function get_cp_themes() {
 
@@ -25,10 +29,7 @@ class ThemeUpdate {
 		$all_themes = wp_get_themes();
 		$cp_themes  = array();
 		foreach ( $all_themes as $slug => $theme ) {
-			if ( $theme->display( 'UpdateURI' ) === '' ) {
-				continue;
-			}
-			if ( strpos( $theme->display( 'UpdateURI' ), \CLASSICPRESS_DIRECTORY_INTEGRATION_URL ) !== 0 ) {
+			if ( ! self::matches_directory_theme( $theme->get( 'UpdateURI' ), $slug ) ) {
 				continue;
 			}
 			$cp_themes[ $slug ] = array(
@@ -54,16 +55,10 @@ class ThemeUpdate {
 
 		// https://developer.wordpress.org/reference/hooks/update_themes_hostname/
 
-		// Get the slug from Update URI
-		if ( preg_match( '/themes\?byslug=(.*)/', $theme_data['UpdateURI'], $matches ) !== 1 ) {
+		if ( ! self::matches_directory_theme( $theme_data['UpdateURI'] ?? '', $theme_stylesheet ) ) {
 			return $update;
 		}
-
-		// Check if the slug matches theme dir
-		if ( ! isset( $matches[1] ) || $theme_stylesheet !== $matches[1] ) {
-			return $update;
-		}
-		$slug = $matches[1];
+		$slug = $theme_stylesheet;
 
 		// Check if we have that theme in installed ones
 		$themes = $this->get_cp_themes();

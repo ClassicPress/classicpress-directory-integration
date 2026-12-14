@@ -339,7 +339,8 @@ class PluginInstall {
 										if ( $is_active ) {
 											$label = is_network_admin() ? __( 'Network Active', 'classicpress-directory-integration' ) : __( 'Active', 'classicpress-directory-integration' );
 											echo '<span class="button cp-plugin-installed" tabindex="0">' . esc_html( $label ) . '</span>';
-										} elseif ( current_user_can( 'activate_plugins' ) && current_user_can( 'activate_plugin', $plugin_file ) ) {
+										} elseif ( ( ! is_multisite() || is_network_admin() || ! is_network_only_plugin( $plugin_file ) )
+											&& current_user_can( 'activate_plugins' ) && current_user_can( 'activate_plugin', $plugin_file ) ) {
 											$url   = add_query_arg(
 												array(
 													'action' => 'activate',
