@@ -4,8 +4,9 @@ namespace ClassicPress\Directory;
 
 class PluginUpdate {
 
-	private $cp_plugins_directory_data = false;
-	private $cp_plugins                = false;
+	use Helpers;
+
+	private $cp_plugins = false;
 
 	public function __construct() {
 
@@ -23,35 +24,30 @@ class PluginUpdate {
 
 	public function plugin_information( $result, $action, $args ) {
 
-		if ( $action !== 'plugin_information' ) {
+		if ( 'plugin_information' !== $action || ! is_string( $args->slug ?? null ) ) {
 			return $result;
 		}
-		$dir_data = $this->get_directory_data( true );
-		$slug     = dirname( $args->slug );
-		if ( ! array_key_exists( $slug, $dir_data ) ) {
+		$plugin_file = $args->slug;
+		$installed   = get_plugins();
+		$slug        = $this->installed_directory_slug( $plugin_file, $installed[ $plugin_file ]['UpdateURI'] ?? '' );
+		if ( '' === $slug ) {
 			return $result;
 		}
 
-		// Query the directory
-		$endpoint = \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . 'plugins?byslug=' . $slug;
-		$response = wp_remote_get( $endpoint, array( 'user-agent' => classicpress_user_agent( true ) ) );
-
-		if ( is_wp_error( $response ) || empty( $response['response'] ) || wp_remote_retrieve_response_code( $response ) !== 200 ) {
-			return false;
+		$data = self::directory_item( 'plugins', $slug );
+		if ( is_wp_error( $data ) ) {
+			return $result;
 		}
-
-		$data_from_dir = json_decode( wp_remote_retrieve_body( $response ), true );
-		$data          = $data_from_dir[0];
 
 		$result = array(
 			'active_installs'   => (int) $data['meta']['active_installations'],
 			'author'            => $data['meta']['developer_name'],
-			'banners'           => $this->get_plugin_images( 'banner', $slug ),
+			'banners'           => $this->get_plugin_images( 'banner', $plugin_file ),
 			'description'       => 'false',
-			'icons'             => $this->get_plugin_images( 'icon', $slug ),
+			'icons'             => $this->get_plugin_images( 'icon', $plugin_file ),
 			'name'              => $data['title']['rendered'],
 			'requires_php'      => $data['meta']['requires_php'],
-			'screenshots'       => $this->get_plugin_images( 'screenshot', $slug ),
+			'screenshots'       => $this->get_plugin_images( 'screenshot', $plugin_file ),
 			'sections'          => array(
 				'description' => $data['content']['rendered'],
 				//'faq'            => 'frequently asked questions',
@@ -95,12 +91,9 @@ class PluginUpdate {
 		return (object) $result;
 	}
 
-	private function get_plugin_images( $type, $plugin ) { // phpcs:ignore Generic.Metrics.CyclomaticComplexity.TooHigh
+	private function get_plugin_images( $type, $plugin_file ) { // phpcs:ignore Generic.Metrics.CyclomaticComplexity.TooHigh
 		$images = array();
-
-		if ( empty( $plugin ) ) {
-			return $images;
-		}
+		$plugin = dirname( $plugin_file );
 
 		if ( ! in_array( $type, array( 'icon', 'banner', 'screenshot' ), true ) ) {
 			return $images;
@@ -193,10 +186,8 @@ class PluginUpdate {
 
 	public function after_plugin_row( $plugin_file, $plugin_data, $status ) {
 
-		$slug    = dirname( $plugin_file );
-		$plugins = $this->get_cp_plugins();
-
-		if ( ! array_key_exists( $slug, $plugins ) ) {
+		$slug = $this->installed_directory_slug( $plugin_file, $plugin_data['UpdateURI'] ?? '' );
+		if ( '' === $slug ) {
 			return;
 		}
 
@@ -207,7 +198,7 @@ class PluginUpdate {
 		}
 
 		$data   = $dir_data[ $slug ];
-		$plugin = $plugins[ $slug ];
+		$plugin = $this->get_cp_plugins()[ $slug ];
 
 		if ( version_compare( $plugin['Version'], $data['Version'] ) >= 0 ) {
 			// No updates available
@@ -241,74 +232,22 @@ class PluginUpdate {
 		$this->get_directory_data( true );
 	}
 
-	// Get all installed ClassicPress plugin
 	private function get_cp_plugins() {
-
-		if ( $this->cp_plugins !== false ) {
-			return $this->cp_plugins;
+		if ( false === $this->cp_plugins ) {
+			$this->cp_plugins = array_filter( self::directory_plugin_inventory() );
 		}
-
-		$all_plugins = get_plugins();
-		$cp_plugins  = array();
-		foreach ( $all_plugins as $slug => $plugin ) {
-			if ( ! array_key_exists( 'UpdateURI', $plugin ) ) {
-				continue;
-			}
-			if ( strpos( $plugin['UpdateURI'], \CLASSICPRESS_DIRECTORY_INTEGRATION_URL ) !== 0 ) {
-				continue;
-			}
-			$cp_plugins[ dirname( $slug ) ] = array(
-				'WPSlug'      => $slug,
-				'Version'     => $plugin['Version'],
-				'RequiresPHP' => array_key_exists( 'RequiresPHP', $plugin ) ? $plugin['RequiresPHP'] : null,
-				'RequiresCP'  => array_key_exists( 'RequiresCP', $plugin ) ? $plugin['RequiresCP'] : null,
-				'PluginURI'   => array_key_exists( 'PluginURI', $plugin ) ? $plugin['PluginURI'] : null,
-			);
-		}
-
-		$this->cp_plugins = $cp_plugins;
 		return $this->cp_plugins;
+	}
+
+	private function installed_directory_slug( $plugin_file, $uri ) {
+		$slug    = self::directory_plugin_slug( $uri );
+		$plugins = $this->get_cp_plugins();
+		return ( $plugins[ $slug ]['WPSlug'] ?? null ) === $plugin_file ? $slug : '';
 	}
 
 	// Get data from the directory for all installed ClassicPress plugin
 	private function get_directory_data( $force = false ) {
-
-		// Try to get stored data
-		if ( ! $force && $this->cp_plugins_directory_data !== false ) {
-			// We have it in memory
-			return $this->cp_plugins_directory_data;
-		}
-		$this->cp_plugins_directory_data = get_transient( 'cpdi_directory_data_plugins' );
-		if ( ! $force && $this->cp_plugins_directory_data !== false ) {
-			// We have it in transient
-			return $this->cp_plugins_directory_data;
-		}
-
-		// Query the directory
-		$plugins  = $this->get_cp_plugins();
-		$endpoint = \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . 'plugins?byslug=' . implode( ',', array_keys( $plugins ) ) . '&_fields=meta';
-		$response = wp_remote_get( $endpoint, array( 'user-agent' => classicpress_user_agent( true ) ) );
-
-		if ( is_wp_error( $response ) || empty( $response['response'] ) || wp_remote_retrieve_response_code( $response ) !== 200 ) {
-			return array();
-		}
-
-		$data_from_dir = json_decode( wp_remote_retrieve_body( $response ), true );
-		$data          = array();
-
-		foreach ( $data_from_dir as $single_data ) {
-			$data[ $single_data['meta']['slug'] ] = array(
-				'Download'        => $single_data['meta']['download_link'],
-				'Version'         => $single_data['meta']['current_version'],
-				'RequiresPHP'     => $single_data['meta']['requires_php'],
-				'RequiresCP'      => $single_data['meta']['requires_cp'],
-				'active_installs' => $single_data['meta']['active_installations'],
-			);
-		}
-
-		$this->cp_plugins_directory_data = $data;
-		set_transient( 'cpdi_directory_data_plugins', $this->cp_plugins_directory_data, 3 * HOUR_IN_SECONDS );
-		return $this->cp_plugins_directory_data;
+		return $this->directory_updates( 'plugins', $this->get_cp_plugins(), $force );
 	}
 
 	// Filter to trigger updates using Update URI header
@@ -316,43 +255,31 @@ class PluginUpdate {
 
 		// https://developer.wordpress.org/reference/hooks/update_plugins_hostname/
 
-		// Get the slug from Update URI
-		if ( preg_match( '/plugins\?byslug=(.*)/', $plugin_data['UpdateURI'], $matches ) !== 1 ) {
-			return false;
-		}
-
-		// Check if the slug matches plugin file
-		if ( ! isset( $matches[1] ) || dirname( $plugin_file ) !== $matches[1] ) {
-			return false;
-		}
-		$slug = $matches[1];
-
-		// Check if we have that plugin in installed ones
-		$plugins = $this->get_cp_plugins();
-		if ( ! array_key_exists( $slug, $plugins ) ) {
-			return false;
+		$slug = $this->installed_directory_slug( $plugin_file, $plugin_data['UpdateURI'] ?? '' );
+		if ( '' === $slug ) {
+			return $update;
 		}
 
 		// Check if we have that plugin in directory ones
 		$dir_data = $this->get_directory_data();
 		if ( ! array_key_exists( $slug, $dir_data ) ) {
-			return false;
+			return $update;
 		}
 
-		$plugin = $plugins[ $slug ];
+		$plugin = $this->get_cp_plugins()[ $slug ];
 		$data   = $dir_data[ $slug ];
 
 		if ( version_compare( $plugin['Version'], $data['Version'] ) >= 0 ) {
 			// No updates available
-			return false;
+			return $update;
 		}
 		if ( version_compare( classicpress_version(), $data['RequiresCP'] ) === -1 ) {
 			// Higher CP version required
-			return false;
+			return $update;
 		}
 		if ( version_compare( phpversion(), $data['RequiresPHP'] ) === -1 ) {
 			// Higher PHP version required
-			return false;
+			return $update;
 		}
 
 		$update = array(
@@ -361,8 +288,8 @@ class PluginUpdate {
 			'package'      => $data['Download'],
 			'requires_php' => $data['RequiresPHP'],
 			'requires_cp'  => $data['RequiresCP'],
-			'banners'      => $this->get_plugin_images( 'banner', $slug ),
-			'icons'        => $this->get_plugin_images( 'icon', $slug ),
+			'banners'      => $this->get_plugin_images( 'banner', $plugin_file ),
+			'icons'        => $this->get_plugin_images( 'icon', $plugin_file ),
 
 		);
 

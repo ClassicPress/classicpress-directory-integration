@@ -4,14 +4,19 @@ namespace ClassicPress\Directory;
 
 class ThemeUpdate {
 
-	private $cp_themes_directory_data = false;
-	private $cp_themes                = false;
+	use Helpers;
+
+	private $cp_themes = false;
 
 	public function __construct() {
 
 		// Hook to check for updates
 		$update_plugins_hook = 'update_themes_' . wp_parse_url( \CLASSICPRESS_DIRECTORY_INTEGRATION_URL, PHP_URL_HOST );
 		add_filter( $update_plugins_hook, array( $this, 'update_uri_filter' ), 10, 4 );
+	}
+
+	private static function matches_directory_theme( $uri, $stylesheet ) {
+		return $uri === \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . 'themes?byslug=' . $stylesheet;
 	}
 
 	// Get all installed ClassicPress themes
@@ -24,15 +29,12 @@ class ThemeUpdate {
 		$all_themes = wp_get_themes();
 		$cp_themes  = array();
 		foreach ( $all_themes as $slug => $theme ) {
-			if ( $theme->display( 'UpdateURI' ) === '' ) {
-				continue;
-			}
-			if ( strpos( $theme->display( 'UpdateURI' ), \CLASSICPRESS_DIRECTORY_INTEGRATION_URL ) !== 0 ) {
+			if ( ! self::matches_directory_theme( $theme->get( 'UpdateURI' ), $slug ) ) {
 				continue;
 			}
 			$cp_themes[ $slug ] = array(
 				'WPSlug'      => $slug,
-				'Version'     => $theme->display( 'UpdateURI' ),
+				'Version'     => $theme->get( 'Version' ),
 				'RequiresPHP' => $theme->display( 'RequiresPHP' ),
 				'RequiresCP'  => $theme->display( 'RequiresCP' ),
 				'PluginURI'   => $theme->display( 'PluginURI' ),
@@ -45,43 +47,7 @@ class ThemeUpdate {
 
 	// Get data from the directory for all installed ClassicPress themes
 	private function get_directory_data( $force = false ) {
-
-		// Try to get stored data
-		if ( ! $force && $this->cp_themes_directory_data !== false ) {
-			// We have it in memory
-			return $this->cp_themes_directory_data;
-		}
-		$this->cp_themes_directory_data = get_transient( 'cpdi_directory_data_themes' );
-		if ( ! $force && $this->cp_themes_directory_data !== false ) {
-			// We have it in transient
-			return $this->cp_themes_directory_data;
-		}
-
-		// Query the directory
-		$themes   = $this->get_cp_themes();
-		$endpoint = \CLASSICPRESS_DIRECTORY_INTEGRATION_URL . 'themes?byslug=' . implode( ',', array_keys( $themes ) ) . '&_fields=meta';
-		$response = wp_remote_get( $endpoint, array( 'user-agent' => classicpress_user_agent( true ) ) );
-
-		if ( is_wp_error( $response ) || empty( $response['response'] ) || wp_remote_retrieve_response_code( $response ) !== 200 ) {
-			return array();
-		}
-
-		$data_from_dir = json_decode( wp_remote_retrieve_body( $response ), true );
-		$data          = array();
-
-		foreach ( $data_from_dir as $single_data ) {
-			$data[ $single_data['meta']['slug'] ] = array(
-				'Download'        => $single_data['meta']['download_link'],
-				'Version'         => $single_data['meta']['current_version'],
-				'RequiresPHP'     => $single_data['meta']['requires_php'],
-				'RequiresCP'      => $single_data['meta']['requires_cp'],
-				'active_installs' => $single_data['meta']['active_installations'],
-			);
-		}
-
-		$this->cp_themes_directory_data = $data;
-		set_transient( 'cpdi_directory_data_themes', $this->cp_themes_directory_data, 3 * HOUR_IN_SECONDS );
-		return $this->cp_themes_directory_data;
+		return $this->directory_updates( 'themes', $this->get_cp_themes(), $force );
 	}
 
 	// Filter to trigger updates using Update URI header
@@ -89,28 +55,22 @@ class ThemeUpdate {
 
 		// https://developer.wordpress.org/reference/hooks/update_themes_hostname/
 
-		// Get the slug from Update URI
-		if ( preg_match( '/themes\?byslug=(.*)/', $theme_data['UpdateURI'], $matches ) !== 1 ) {
-			return false;
+		if ( ! self::matches_directory_theme( $theme_data['UpdateURI'] ?? '', $theme_stylesheet ) ) {
+			return $update;
 		}
-
-		// Check if the slug matches theme dir
-		if ( ! isset( $matches[1] ) || $theme_stylesheet !== $matches[1] ) {
-			return false;
-		}
-		$slug = $matches[1];
+		$slug = $theme_stylesheet;
 
 		// Check if we have that theme in installed ones
 		$themes = $this->get_cp_themes();
 
 		if ( ! array_key_exists( $slug, $themes ) ) {
-			return false;
+			return $update;
 		}
 
 		// Check if we have that theme in directory ones
 		$dir_data = $this->get_directory_data();
 		if ( ! array_key_exists( $slug, $dir_data ) ) {
-			return false;
+			return $update;
 		}
 
 		$theme = $themes[ $slug ];
@@ -118,15 +78,15 @@ class ThemeUpdate {
 
 		if ( version_compare( $theme['Version'], $data['Version'] ) >= 0 ) {
 			// No updates available
-			return false;
+			return $update;
 		}
-		if ( version_compare( classicpress_version(), $theme['RequiresCP'] ) === -1 ) {
+		if ( version_compare( classicpress_version(), $data['RequiresCP'] ) === -1 ) {
 			// Higher CP version required
-			return false;
+			return $update;
 		}
-		if ( version_compare( phpversion(), $theme['RequiresPHP'] ) === -1 ) {
+		if ( version_compare( phpversion(), $data['RequiresPHP'] ) === -1 ) {
 			// Higher PHP version required
-			return false;
+			return $update;
 		}
 
 		$update = array(
